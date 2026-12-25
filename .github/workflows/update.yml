@@ -1,0 +1,59 @@
+name: 가격 수집과 배포
+
+on:
+  schedule:
+    - cron: "17 20 * * *"   # 한국 시각 오전 5시 17분
+    - cron: "17 9 * * *"    # 한국 시각 오후 6시 17분
+  workflow_dispatch:         # Actions 화면의 Run workflow 버튼
+  push:
+    branches: [main]
+    paths-ignore: ["site/data/**", "README.md"]
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: update-prices
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: 인식 규칙 검사
+        run: python3 -m unittest discover tests
+      - name: 가격 수집
+        id: collect
+        continue-on-error: true
+        run: python3 -u collector/collect.py
+      - name: 수집한 가격 저장
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add site/data
+          git diff --cached --quiet && exit 0
+          git commit -m "가격 갱신 $(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M')"
+          git pull --rebase origin main
+          git push
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - name: 홈페이지 배포
+        id: deploy
+        uses: actions/deploy-pages@v5
+      - name: 수집 실패 알림
+        # 일부 출처가 실패해도 화면은 배포하고, 마지막에 실패로 표시해 메일 알림이 가게 한다
+        if: steps.collect.outcome == 'failure'
+        run: |
+          echo "::error::일부 가격 출처를 수집하지 못했습니다. 가격 수집 단계의 기록을 확인하세요."
+          exit 1
