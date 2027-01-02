@@ -64,11 +64,12 @@ function titleOf(item) {
 }
 const avgCut = (item) => (item.avg && item.price < item.avg ? Math.round((1 - item.price / item.avg) * 100) : 0);
 
+const isLowest = (item) => Boolean(item.low && item.price <= item.low && item.days >= 14);
+
 function badges(item) {
   const out = [];
-  if (item.low && item.price <= item.low && item.days >= 14) out.push(["mint", `역대 최저가 (${item.days}일 추적)`]);
+  if (isLowest(item)) out.push(["mint", `역대 최저가 (${item.days}일 추적)`]);
   if (avgCut(item) >= 3) out.push(["mint", `평균보다 ${avgCut(item)}% 저렴`]);
-  if (item.posted) out.push(["info", `핫딜 ${day(item.posted)} 등록`]);
   if (item.kind === "diaper" && /여아용|남아용/.test(item.gender)) out.push(["", item.gender]);
   if (item.kind === "formula" && item.type !== "일반") out.push(["", item.type === "특수" ? "특수분유" : "산양분유"]);
   if (item.stick) out.push(["", "스틱형"]);
@@ -78,7 +79,7 @@ function badges(item) {
 }
 const link = (item, cls, text) =>
   `<a class="${cls}" href="${esc(safeUrl(item.buy || item.url))}" target="_blank" rel="noopener noreferrer" aria-label="${esc(item.name)} ${esc(text)}">${esc(text)}</a>`;
-const buyText = (item) => (item.buy ? `${item.mall}에서 구매` : item.posted ? "핫딜 보러 가기" : "가격 이력과 구매");
+const buyText = (item) => (item.buy ? `${item.mall}에서 구매` : "가격 이력과 구매");
 
 function groupRow(group, rank) {
   const b = group.best;
@@ -98,10 +99,10 @@ function groupRow(group, rank) {
     <div class="actions">${link(b, "buy", buyText(b))}
     <button type="button" class="ghost star" data-fav="${esc(group.key)}" aria-pressed="${fav}">${fav ? "★ 찜함" : "☆ 찜"}</button>
     <button type="button" class="ghost" data-open="${esc(group.key)}" aria-expanded="${isOpen}">${isOpen ? "접기" : others.length ? `다른 구성 ${group.list.length - 1}개` : "자세히"}</button></div>
-    ${isOpen ? `<div class="more"><p class="meta">${esc(b.name)}</p>
+    ${isOpen ? `<div class="more"><p class="meta">${esc(b.name)}</p><p class="meta">가격 확인 ${day(b.checked)}</p>
       ${b.low ? `<p class="meta">역대 최저 ${won(b.low)}${b.avg ? `, 평균 ${won(b.avg)}` : ""}</p>` : ""}
       ${b.buy ? `<p class="meta">${`<a href="${esc(safeUrl(b.url))}" target="_blank" rel="noopener noreferrer">가격 변동 그래프 보기</a>`}</p>` : ""}
-      ${others.length ? `<h3>다른 구성</h3><ul>${others.map((o) => `<li><span>${esc([packText(o), o.mall, o.kind === "diaper" && o.gender !== "공용" ? o.gender : "", o.posted ? "핫딜" : "", o.check ? "구성 확인" : ""].filter(Boolean).join(", "))}</span><span class="nowrap">${unitText(o)}, ${won(o.price)} ${link(o, "", "보기")}</span></li>`).join("")}</ul>` : ""}
+      ${others.length ? `<h3>다른 구성</h3><ul>${others.map((o) => `<li><span>${esc([packText(o), o.mall, o.kind === "diaper" && o.gender !== "공용" ? o.gender : "", o.check ? "구성 확인" : ""].filter(Boolean).join(", "))}</span><span class="nowrap">${unitText(o)}, ${won(o.price)} ${link(o, "", "보기")}</span></li>`).join("")}</ul>` : ""}
       ${past.length > 1 ? `<h3>최저 단가 변화</h3><ul>${past.map(([d, u]) => `<li><span>${esc(d.slice(5).replace("-", "월 "))}일부터</span><span class="nowrap">${won(u)}</span></li>`).join("")}</ul>` : ""}
     </div>` : ""}</article>`;
 }
@@ -135,7 +136,7 @@ function renderFilters() {
     <div class="chips" aria-label="종류">${forms.map(([v, t]) => chip(t, f.form === v, "form", v)).join("")}</div>
     <div class="tools"><label style="display:contents"><span class="sr">제품 검색</span><input type="search" id="q" placeholder="제품 이름 검색 (예: 네이처메이드)" value="${esc(f.q)}"></label>
     ${select("brand", "브랜드", [["", "모든 브랜드"], ...brands.map((b) => [b, b])], f.brand)}
-    ${select("mall", "쇼핑몰", [["", "모든 쇼핑몰"], ...malls.map((m) => [m, m])], f.mall)}
+    ${malls.length < 2 ? "" : select("mall", "쇼핑몰", [["", "모든 쇼핑몰"], ...malls.map((m) => [m, m])], f.mall)}
     ${select("sort", "정렬", [["unit", "단가 낮은 순"], ["price", "총액 낮은 순"], ["cut", "평균 대비 할인 순"]], f.sort)}</div>`;
 }
 
@@ -158,12 +159,12 @@ function filtered() {
 function renderView() {
   const view = $("view");
   if (state.tab === "deal") {
-    const deals = data.items.filter((i) => i.posted && (!state.deal.kind || i.kind === state.deal.kind)).sort((a, b) => (a.posted < b.posted ? 1 : -1));
-    view.innerHTML = deals.length ? `<p class="count">최근 14일 핫딜 ${deals.length}개, 최신순. 이미 끝난 딜이 있을 수 있어요.</p><div class="list">${deals.slice(0, shown).map((d) =>
-      `<article class="row"><div class="top"><span class="rank" aria-hidden="true">🔥</span><div><h2>${esc(d.name)}</h2><p class="meta">${esc(d.mall)}, ${day(d.posted)}</p>${d.check ? badges({check: true, kind: ""}) : ""}</div>
-      <div class="price"><strong>${d.price ? won(d.price) : "가격 확인"}</strong><small>${d.unit ? unitText(d) : ""}</small></div></div><div class="actions">${link(d, "buy", "핫딜 보러 가기")}</div></article>`).join("")}</div>
-      ${deals.length > shown ? `<button type="button" class="wide" data-more>더 보기 (${deals.length - shown}개 남음)</button>` : ""}`
-      : `<p class="empty">최근 14일 안에 올라온 핫딜이 없어요.</p>`;
+    const list = groups.filter((g) => (!state.deal.kind || g.best.kind === state.deal.kind) && (avgCut(g.best) >= 3 || isLowest(g.best)))
+      .sort((a, b) => avgCut(b.best) - avgCut(a.best) || a.best.unit - b.best.unit);
+    view.innerHTML = list.length
+      ? `<p class="count">평소보다 싸거나 역대 최저가인 제품 ${list.length}종, 할인 큰 순</p><div class="list">${list.slice(0, shown).map((g, i) => groupRow(g, i + 1)).join("")}</div>
+         ${list.length > shown ? `<button type="button" class="wide" data-more>더 보기 (${list.length - shown}종 남음)</button>` : ""}`
+      : `<p class="empty">지금은 평소보다 싼 제품이 없어요. 다음 수집 뒤에 다시 확인해 주세요.</p>`;
     return;
   }
   if (state.tab === "fav") {

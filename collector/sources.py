@@ -1,7 +1,7 @@
-"""가격 출처별 수집기. 두 곳 모두 robots.txt에서 일반 접근을 허용한다.
+"""가격 출처: 굿바이(goodbuy.im). 쿠팡 판매가를 매일 기록하는 가격 추적 서비스로,
+robots.txt에서 일반 접근을 허용한다.
 
-굿바이(goodbuy.im)      쿠팡 판매가를 매일 기록하는 가격 추적 서비스
-지름알림(jirum-alarm.com) 토스쇼핑, G마켓, 롯데온 등에 올라온 핫딜 모음
+지름알림(jirum-alarm.com)은 2027년 1월 2일부터 이 수집기의 접근을 막아(403) 뺐다.
 """
 import html
 import json
@@ -14,11 +14,14 @@ import urllib.request
 UA = "Mozilla/5.0 (compatible; diaper-price-board/1.0)"
 DELAY = 1.0  # 상대 서버에 부담을 주지 않도록 요청 사이에 쉰다
 GOODBUY = "https://goodbuy.im"
-JIRUM = "https://jirum-alarm.com"
 
 
 class SourceError(Exception):
     pass
+
+
+class NotFound(SourceError):
+    """상품 페이지가 없어졌다(404, 410)."""
 
 
 def fetch(url, tries=3):
@@ -31,8 +34,10 @@ def fetch(url, tries=3):
                 return res.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as err:
             last = err
-            if err.code in (401, 403, 404, 410):
-                break  # 막혔거나 없는 페이지는 다시 두드리지 않는다
+            if err.code in (404, 410):
+                raise NotFound(f"{url} -> {err}") from err
+            if err.code in (401, 403):
+                break  # 막힌 페이지는 다시 두드리지 않는다
         except (urllib.error.URLError, TimeoutError, OSError) as err:
             last = err
     raise SourceError(f"{url} -> {last}")
@@ -106,31 +111,3 @@ def parse_goodbuy_detail(page):
 
 def goodbuy_detail(item_id):
     return parse_goodbuy_detail(fetch(f"{GOODBUY}/product/{item_id[1:]}"))
-
-
-MALL_NAMES = {"토스": "토스쇼핑", "지마켓": "G마켓", "롯데온": "롯데온", "ssg": "SSG", "네이버": "네이버쇼핑"}
-
-
-def parse_jirum_cards(page):
-    deals = []
-    body = re.sub(r"<script.*?</script>", "", page, flags=re.S)
-    starts = [m for m in re.finditer(r'<a [^>]*href="(/(?:products|hotdeal)/(\d+))"[^>]*>', body)]
-    for i, m in enumerate(starts):
-        end = body.find("</a>", m.end())
-        block = body[m.end():end if end > 0 else None]
-        title = re.search(r'<img[^>]*? title="([^"]*)"', block) or re.search(r'line-clamp-2[^>]*>([^<]*)<', block)
-        seller = re.search(r'aria-label="판매처 ([^",]*)', block)
-        when = re.search(r'dateTime="([^"]+)"', block)
-        price = re.search(r'text-gray-900">\s*([\d,]+)원', block)
-        if not title or not when:
-            continue
-        mall = html.unescape(seller.group(1)).strip() if seller else "판매처 확인"
-        deals.append({
-            "id": "j" + m.group(2), "name": strip_tags(title.group(1)), "price": to_won(price.group(1)) if price else None,
-            "mall": MALL_NAMES.get(mall, mall), "posted": when.group(1), "url": JIRUM + m.group(1),
-        })
-    return deals
-
-
-def jirum_search(keyword):
-    return parse_jirum_cards(fetch(f"{JIRUM}/search?keyword={urllib.parse.quote(keyword)}"))

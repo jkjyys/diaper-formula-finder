@@ -107,6 +107,30 @@ class Details(unittest.TestCase):
         self.assertNotIn("detail", left[4])
 
 
+    def test_unlisted_items_are_rechecked_not_lost(self):
+        now = datetime(2026, 12, 25, 12, tzinfo=collect.KST)
+        old = lambda n, days: {"id": f"g{n}", "key": f"k{n}", "kind": "diaper", "stage": 1, "form": "밴드", "qty": 100,
+                               "price": 20000, "unit": 200.0, "checked": (now - timedelta(days=days)).isoformat()}
+        def page(item_id):
+            if item_id == "g2":
+                raise sources.NotFound("404")
+            if item_id in ("g4", "g5"):
+                raise sources.SourceError("timeout")
+            return {"price": 21000, "stock": item_id != "g1", "modified": "2026-12-24"}
+        original, sources.goodbuy_detail = sources.goodbuy_detail, page
+        try:
+            left = collect.carry_over([old(9, 0)], [old(9, 1), old(1, 1), old(2, 1), old(3, 1), old(4, 1), old(5, 8)], now, "2026-12-25")
+        finally:
+            sources.goodbuy_detail = original
+        # 9 이번에도 있음, 1 품절, 2 삭제됨, 3 판매 중(새 가격), 4 확인 실패지만 최근, 5 확인 실패에 오래됨
+        self.assertEqual([(i["id"], i["price"]) for i in left], [("g9", 20000), ("g3", 21000), ("g4", 20000)])
+
+    def test_mail_only_for_long_failures(self):
+        now = datetime(2026, 12, 25, 12, tzinfo=collect.KST)
+        row = lambda ok, hours: [{"ok": ok, "label": "x", "ok_at": (now - timedelta(hours=hours)).isoformat()}]
+        self.assertEqual([collect.overdue(row(*a), now) for a in [(True, 0), (False, 9), (False, 30)]], [0, 0, 2])
+
+
 class Pages(unittest.TestCase):
     """실제 페이지에서 잘라 둔 조각으로 화면 구조 인식을 검사한다."""
     def read(self, name):
@@ -122,10 +146,6 @@ class Pages(unittest.TestCase):
         d = sources.parse_goodbuy_detail(self.read("goodbuy_detail.html"))
         self.assertEqual((d["price"], d["low"], d["avg"], d["modified"], d["stock"]), (35660, 35660, 36240, "2026-12-24", True))
         self.assertTrue(d["buy"].startswith("https://www.coupang.com/"))
-
-    def test_jirum(self):
-        deals = sources.parse_jirum_cards(self.read("jirum_list.html"))
-        self.assertEqual([(d["mall"], d["price"]) for d in deals], [("G마켓", 118860), ("쿠팡", None)])
 
 
 if __name__ == "__main__":

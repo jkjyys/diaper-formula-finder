@@ -52,7 +52,7 @@ jobs:
         id: deploy
         uses: actions/deploy-pages@v5
       - name: 수집 실패 알림
-        # 일부 출처가 실패해도 화면은 배포하고, 마지막에 실패로 표시해 메일 알림이 가게 한다
+        # 한 번의 실패는 넘어가고, 20시간 넘게 이어진 실패만 메일 알림이 가게 한다
         if: steps.collect.outcome == 'failure'
         run: |
           echo "::error::일부 가격 출처를 수집하지 못했습니다. 가격 수집 단계의 기록을 확인하세요."

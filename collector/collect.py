@@ -7,7 +7,6 @@
 import json
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import sources
@@ -21,11 +20,9 @@ GOODBUY_FORMULA = [("/category/baby?c=221995", 3)] + [
     (f"/search?q={sources.urllib.parse.quote(q)}", pages) for q, pages in [
         ("분유", 6), ("압타밀 분유", 3), ("힙 분유", 2), ("앱솔루트 분유", 3), ("아이엠마더", 2),
         ("임페리얼 분유", 2), ("위드맘 분유", 2), ("아기사랑수", 2), ("산양분유", 2)]]
-JIRUM_WORDS = ["기저귀", "하기스 기저귀", "팸퍼스 기저귀", "마미포코", "보솜이", "나비잠", "킨도 기저귀", "페넬로페",
-               "분유", "압타밀", "힙 분유", "앱솔루트 분유", "아이엠마더", "임페리얼 분유", "위드맘", "산양분유"]
-DEAL_DAYS = 14        # 이보다 오래된 핫딜은 목록에서 뺀다
-RANK_DEAL_DAYS = 3    # 가격 순위에는 최근 핫딜만 넣는다
-KEEP_DAYS = 3         # 출처가 실패했을 때 직전 가격을 유지하는 기간
+KEEP_DAYS = 5         # 이 기간 안에 가격을 다시 확인하지 못한 상품은 뺀다
+RECHECK = 70          # 목록에서 안 보이는 상품을 한 번에 몇 개까지 직접 열어 볼지
+ALERT_HOURS = 20      # 한 출처가 이 시간 넘게 계속 실패하면 메일이 가게 한다
 DETAIL_TOP = 4        # 단계와 형태마다 상위 몇 개를 상세 확인할지
 DETAIL_ROUNDS = 6     # 품절 상품을 빼고 다음 상품을 확인하는 최대 횟수
 HISTORY_DAYS = 120
@@ -58,8 +55,6 @@ def build(raw, parsed, now, source):
             "url": raw["url"], "src": source, "checked": now.isoformat(timespec="minutes")}
     if raw.get("list") and raw["list"] > raw["price"]:
         item["list"] = raw["list"]
-    if raw.get("posted"):
-        item["posted"] = raw["posted"]
     item["unit"] = unit_price(item)
     item["key"] = group_key(item)
     return item
@@ -82,19 +77,6 @@ def collect_goodbuy(kind, now):
     return list(items.values())
 
 
-def collect_jirum(now):
-    items, limit = {}, now - timedelta(days=DEAL_DAYS)
-    for word in JIRUM_WORDS:
-        for raw in sources.jirum_search(word):
-            posted = datetime.fromisoformat(raw["posted"].replace("Z", "+00:00"))
-            if posted < limit:
-                continue
-            parsed = parse_diaper(raw["name"]) or parse_formula(raw["name"])
-            if parsed:
-                items[raw["id"]] = build(raw, parsed, now, "지름알림")
-    return list(items.values())
-
-
 def dedupe(items):
     """같은 제품, 같은 구성, 같은 가격이 여러 번 등록된 경우 상세를 확인한 하나만 남긴다."""
     best = {}
@@ -108,12 +90,9 @@ def dedupe(items):
     return list(best.values())
 
 
-def rankable(item, now):
+def rankable(item):
     if not item["unit"] or item["stage"] is None or (item["kind"] == "diaper" and not item["form"]):
         return False
-    if item.get("posted"):
-        posted = datetime.fromisoformat(item["posted"].replace("Z", "+00:00"))
-        return now - posted <= timedelta(days=RANK_DEAL_DAYS)
     return True
 
 
@@ -144,7 +123,36 @@ def apply_detail(item, found, now, today):
         if found.get(name):
             item[name] = found[name]
     item["detail"] = today
+    item["checked"] = now.isoformat(timespec="minutes")
     return bool(item["unit"])
+
+
+def carry_over(fresh, previous, now, today):
+    """직전에는 있었지만 이번 목록에서 안 보이는 상품을 잃어버리지 않게 이어받는다.
+
+    굿바이 목록은 최근 갱신된 상품 위주로 바뀌어서, 안 보인다고 품절은 아니다. 확인한 지
+    오래된 순서로 직접 열어 보고 품절이거나 없어진 상품만 뺀다.
+    """
+    seen = {i["id"] for i in fresh}
+    missing = sorted((dict(i) for i in previous if i["id"] not in seen), key=lambda i: i["checked"])
+    kept, gone, failures = [], 0, 0
+    for n, item in enumerate(missing):
+        if n < RECHECK and failures < 5:
+            try:
+                if not apply_detail(item, sources.goodbuy_detail(item["id"]), now, today):
+                    gone += 1
+                    continue
+            except sources.NotFound:
+                gone += 1
+                continue
+            except sources.SourceError as err:
+                print("재확인 실패:", err)
+                failures += 1
+        kept.append(item)
+    limit = (now - timedelta(days=KEEP_DAYS)).isoformat()
+    kept = [i for i in kept if i["checked"] >= limit]
+    print(f"목록에서 안 보인 상품 {len(missing)}개 중 {len(kept)}개 유지, 품절이나 삭제 {gone}개")
+    return fresh + kept
 
 
 def add_details(items, previous, now, today):
@@ -163,6 +171,8 @@ def add_details(items, previous, now, today):
             done.add(item["id"])
             try:
                 found = sources.goodbuy_detail(item["id"])
+            except sources.NotFound:
+                found = {}
             except sources.SourceError as err:
                 print("상세 확인 실패:", err)
                 failures += 1
@@ -191,7 +201,7 @@ def update_history(history, items, now, today):
     """묶음(브랜드, 라인, 단계)별 그날의 최저 단가. 값이 바뀐 날만 적어 파일을 작게 유지한다."""
     best = {}
     for item in items:
-        if rankable(item, now) and (item["key"] not in best or item["unit"] < best[item["key"]]):
+        if rankable(item) and (item["key"] not in best or item["unit"] < best[item["key"]]):
             best[item["key"]] = item["unit"]
     limit = (now - timedelta(days=HISTORY_DAYS)).strftime("%Y-%m-%d")
     for key, unit in best.items():
@@ -208,6 +218,15 @@ def update_history(history, items, now, today):
     return history
 
 
+def overdue(status, now):
+    """한 번 삐끗한 것은 다음 수집에서 대개 회복되므로, 오래 이어진 실패만 알린다."""
+    limit = (now - timedelta(hours=ALERT_HOURS)).isoformat()
+    late = [s["label"] for s in status if not s["ok"] and (s["ok_at"] or "") < limit]
+    if late:
+        print("오래 실패 중인 출처:", ", ".join(late))
+    return 2 if late else 0
+
+
 def main():
     now = datetime.now(KST)
     today = now.strftime("%Y-%m-%d")
@@ -216,21 +235,18 @@ def main():
     jobs = [
         ("goodbuy-diaper", "굿바이 (쿠팡 기저귀)", lambda: collect_goodbuy("diaper", now)),
         ("goodbuy-formula", "굿바이 (쿠팡 분유)", lambda: collect_goodbuy("formula", now)),
-        ("jirum", "지름알림 (여러 쇼핑몰 핫딜)", lambda: collect_jirum(now)),
     ]
-    # 서로 다른 사이트인 지름알림만 동시에 돌린다. 같은 사이트에 겹쳐 요청하지는 않는다.
-    pool = ThreadPoolExecutor(max_workers=1)
-    jirum = pool.submit(jobs[2][2])
-    jobs[2] = (jobs[2][0], jobs[2][1], jirum.result)
     items, status, failed = [], [], []
     for sid, label, job in jobs:
         prev = [i for i in before["items"] if i.get("job") == sid]
-        error = None
+        last = old_status.get(sid, {})
+        error, listed = None, 0
         try:
             fresh = job()
-            # 갑자기 절반 아래로 줄면 사이트 구조가 바뀐 것으로 보고 직전 가격을 지킨다
-            if not fresh or (sid != "jirum" and len(fresh) < len(prev) * 0.5):
-                error = f"수집 결과가 비정상적으로 적음 ({len(fresh)}개, 직전 {len(prev)}개)"
+            listed = len(fresh)
+            # 목록 개수는 날마다 오르내린다. 4분의 1 아래로 줄 때만 사이트 구조가 바뀐 것으로 본다
+            if listed < max(1, last.get("listed", 0) * 0.25):
+                error = f"수집 결과가 비정상적으로 적음 ({listed}개, 직전 {last.get('listed')}개)"
         except Exception as err:  # 한 출처의 문제로 전체가 멈추면 안 된다
             error = f"{type(err).__name__}: {err}"
         if error:
@@ -238,24 +254,25 @@ def main():
             failed.append(sid)
             limit = (now - timedelta(days=KEEP_DAYS)).isoformat()
             fresh = [i for i in prev if i["checked"] >= limit]
-        elif sid != "jirum":
-            fresh = add_details(fresh, prev, now, today)
+        else:
+            fresh = add_details(carry_over(fresh, prev, now, today), prev, now, today)
         for item in fresh:
             item["job"] = sid
         items += fresh
-        ok_at = old_status.get(sid, {}).get("ok_at") if error else now.isoformat(timespec="minutes")
-        status.append({"id": sid, "label": label, "ok": not error, "ok_at": ok_at, "count": len(dedupe(fresh))})
+        ok_at = last.get("ok_at") if error else now.isoformat(timespec="minutes")
+        status.append({"id": sid, "label": label, "ok": not error, "ok_at": ok_at, "count": len(dedupe(fresh)),
+                       "listed": last.get("listed", 0) if error else listed})
         print(f"{label}: {len(fresh)}개")
     items = dedupe(items)
     for item in items:
-        item["rank"] = rankable(item, now)
+        item["rank"] = rankable(item)
     if len(failed) == len(jobs):
         print("모든 출처가 실패해 기존 파일을 그대로 둡니다")
-        return 1
+        return overdue(status, now)
     save("history.json", update_history(load("history.json", {}), items, now, today))
     save("prices.json", {"updated": now.isoformat(timespec="minutes"), "sources": status, "items": items})
     print(f"저장 완료: 전체 {len(items)}개, 순위 대상 {sum(i['rank'] for i in items)}개")
-    return 2 if failed else 0
+    return overdue(status, now)
 
 
 if __name__ == "__main__":
